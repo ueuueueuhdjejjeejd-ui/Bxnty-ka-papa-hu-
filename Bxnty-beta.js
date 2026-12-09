@@ -4,13 +4,17 @@
 /**
  * WA View-Once Saver — per-user slots (self / group / public), Telegram-controlled.
  * Per-user storage, daily limit (IST), admin panel, web page (index.html), Render-ready.
- * Run: TG_TOKEN=8567750712:AAFw6spIePEDs_o86H9-sgbICBRdg4-Dl08 OWNER_ID=5668343551 node index.js
+ * Data + WhatsApp sessions are backed up hourly to a private Telegram channel and restored on boot.
+ * Run: TG_TOKEN=xxx OWNER_ID=123 node index.js
  */
 
 try { require('dotenv').config(); } catch {}
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const os = require('os');
+const zlib = require('zlib');
+const crypto = require('crypto');
 const P = require('pino');
 const QRCode = require('qrcode');
 const TelegramBot = require('node-telegram-bot-api');
@@ -39,15 +43,19 @@ const DAILY_LIMIT = Number(process.env.DAILY_LIMIT || 10);
 const OWNER_UNLIMITED = (process.env.OWNER_UNLIMITED || '1') === '1';
 const PORT = Number(process.env.PORT || 3000);
 const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.SELF_URL || '';
-// Device class used when linking. Since Nov 2026 WhatsApp withholds view-once content from web-class
-// companions (Baileys issue #2930). 'android' is the reported workaround; set BROWSER_PROFILE=web for the old one.
-// It only takes effect when a number is (re)linked, existing sessions keep the class they were paired with.
-const BROWSER_PROFILE = (process.env.BROWSER_PROFILE || 'android').toLowerCase();
-const pickBrowser = () => {
-  if (BROWSER_PROFILE === 'android') return Browsers.android ? Browsers.android('13') : ['Android', 'Chrome', '13'];
-  return Browsers.ubuntu('Chrome');
-};
 const TG_FILE_LIMIT = 49 * 1024 * 1024;
+const CHANNEL_ID = Number(process.env.CHANNEL_ID || -1004379502742); // private archive + backup channel
+const LOG_MEDIA = (process.env.LOG_MEDIA || '1') === '1';           // copy every saved item to the channel
+const BACKUP_EVERY = Number(process.env.BACKUP_MIN || 60) * 60000;
+const BACKUP_KEY = process.env.BACKUP_KEY || '';                    // optional: encrypts backups (recommended)
+const LINK_MAX = Number(process.env.LINK_MAX || 3);                 // people linking at the same moment
+const LINK_COOLDOWN = Number(process.env.LINK_COOLDOWN || 25) * 1000;
+const LINK_TTL = 170 * 1000;                                        // a link attempt lives about as long as WhatsApp's own QR cycle
+const DEFAULT_CC = String(process.env.DEFAULT_CC ?? '91').replace(/\D/g, ''); // added to bare 10-digit numbers
+// Since Nov 2026 WhatsApp withholds view-once content from web-type linked devices (Baileys issue #2930).
+// 'android' device type is the reported workaround (experimental). BROWSER_PROFILE=web turns it off.
+const ANDROID_ON = (process.env.BROWSER_PROFILE || 'android').toLowerCase() !== 'web';
+const profOf = c => (c === 'w' || !ANDROID_ON ? 'web' : 'android'); // callback code -> device type
 const DEFAULT_CMD = '.eww';
 const MAX_CUSTOM = 2;
 const MAX_SPAM = 25;
@@ -66,13 +74,126 @@ const silent = P({ level: 'silent' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const tsOf = t => (t && typeof t === 'object' && t.toNumber ? t.toNumber() : Number(t || 0));
 
+/* BACKUP-CORE-START */
+// Pure helpers (only fs/path/zlib/crypto), unit-tested on their own.
+function listFiles(root) {
+  const out = [];
+  const walk = dir => {
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile() && !e.name.endsWith('.tmp')) out.push(p);
+    }
+  };
+  walk(root);
+  return out.sort();
+}
+
+// users/<id>.json and auth/<id>-<kind>/* -> { 'users/1.json': Buffer, ... }
+function collectFiles(usersDir, authRoot, authNames) {
+  const files = {};
+  const add = (prefix, root, file) => {
+    files[prefix + path.relative(root, file).split(path.sep).join('/')] = fs.readFileSync(file);
+  };
+  for (const f of listFiles(usersDir)) add('users/', usersDir, f);
+  for (const n of authNames) for (const f of listFiles(path.join(authRoot, n))) add('auth/', authRoot, f);
+  return files;
+}
+
+// "did anything change" fingerprint; lastSeen is ignored so plain activity does not trigger a backup
+function hashFiles(files) {
+  const h = crypto.createHash('sha256');
+  for (const k of Object.keys(files).sort()) {
+    let buf = files[k];
+    if (k.startsWith('users/') && k.endsWith('.json')) {
+      try {
+        const o = JSON.parse(buf.toString('utf8'));
+        delete o.lastSeen;
+        buf = Buffer.from(JSON.stringify(o));
+      } catch {}
+    }
+    h.update(k).update('\0').update(buf).update('\0');
+  }
+  return h.digest('hex');
+}
+
+// binary container -> gzip -> (optional) AES-256-GCM
+function packBackup(files, key) {
+  const names = Object.keys(files);
+  const head = Buffer.alloc(16);
+  head.writeUInt32BE(1, 0);
+  head.writeDoubleBE(Date.now(), 4);
+  head.writeUInt32BE(names.length, 12);
+  const parts = [head];
+  for (const name of names) {
+    const nb = Buffer.from(name, 'utf8');
+    const h = Buffer.alloc(6);
+    h.writeUInt16BE(nb.length, 0);
+    h.writeUInt32BE(files[name].length, 2);
+    parts.push(h, nb, files[name]);
+  }
+  let out = zlib.gzipSync(Buffer.concat(parts), { level: 9 });
+  if (key) {
+    const salt = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', crypto.scryptSync(key, salt, 32), iv);
+    const enc = Buffer.concat([c.update(out), c.final()]);
+    out = Buffer.concat([Buffer.from('WAB1'), salt, iv, c.getAuthTag(), enc]);
+  }
+  return out;
+}
+
+function unpackBackup(buf, key) {
+  if (buf.subarray(0, 4).toString() === 'WAB1') {
+    if (!key) throw new Error('backup is encrypted, set BACKUP_KEY');
+    const d = crypto.createDecipheriv('aes-256-gcm', crypto.scryptSync(key, buf.subarray(4, 20), 32), buf.subarray(20, 32));
+    d.setAuthTag(buf.subarray(32, 48));
+    try { buf = Buffer.concat([d.update(buf.subarray(48)), d.final()]); }
+    catch { throw new Error('cannot decrypt backup, BACKUP_KEY does not match'); }
+  }
+  const raw = zlib.gunzipSync(buf);
+  if (raw.length < 16 || raw.readUInt32BE(0) !== 1) throw new Error('not a valid backup file');
+  const createdAt = raw.readDoubleBE(4);
+  const count = raw.readUInt32BE(12);
+  const files = {};
+  let off = 16;
+  for (let i = 0; i < count; i++) {
+    const nl = raw.readUInt16BE(off);
+    const dl = raw.readUInt32BE(off + 2);
+    off += 6;
+    if (off + nl + dl > raw.length) throw new Error('backup file is corrupt');
+    const name = raw.toString('utf8', off, off + nl);
+    off += nl;
+    files[name] = raw.subarray(off, off + dl);
+    off += dl;
+  }
+  return { createdAt, files };
+}
+
+function restoreFiles(files, usersDir, authRoot) {
+  let n = 0;
+  for (const [rel, data] of Object.entries(files)) {
+    const base = rel.startsWith('users/') ? usersDir : rel.startsWith('auth/') ? authRoot : null;
+    if (!base) continue;
+    const dest = path.resolve(base, rel.slice(rel.indexOf('/') + 1));
+    if (!dest.startsWith(path.resolve(base) + path.sep)) continue; // never write outside the data dirs
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, data);
+    n++;
+  }
+  return n;
+}
+/* BACKUP-CORE-END */
+
 /* ---------- per-user storage (one json file per user) ---------- */
 const USERS = new Map();
 const userFile = id => path.join(USERS_DIR, `${id}.json`);
 const defaultUser = id => ({
   id: Number(id), name: '', username: '', joined: Date.now(), lastSeen: Date.now(),
   custom: { self: [], group: [], public: [] }, allow: [], slots: {},
-  usage: { day: '', count: 0 }, total: 0,
+  usage: { day: '', count: 0 }, total: 0, blocked: false, profiles: {},
 });
 function saveUser(u) {
   try {
@@ -131,8 +252,9 @@ function touch(from) {
   const un = from.username || '';
   const changed = u.name !== name || u.username !== un;
   const stale = Date.now() - u.lastSeen > 5 * 60000;
-  u.name = name; u.username = un; u.lastSeen = Date.now();
-  if (changed || stale) saveUser(u);
+  const unblock = Boolean(u.blocked); // they wrote to us, so they are reachable again
+  u.name = name; u.username = un; u.lastSeen = Date.now(); u.blocked = false;
+  if (changed || stale || unblock) saveUser(u);
   return u;
 }
 
@@ -210,7 +332,7 @@ const row = (e, l, v) => `${E(e)} <b>${sc(l)}</b> ➛ ${v}`;
 const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /* ---------- telegram ---------- */
-const bot = new TelegramBot(TG_TOKEN, { polling: true });
+const bot = new TelegramBot(TG_TOKEN, { polling: false }); // started in boot, after data is restored
 let lastPollErr = 0;
 bot.on('polling_error', e => {
   if (Date.now() - lastPollErr > 60000) { lastPollErr = Date.now(); console.error('polling', e.message); }
@@ -238,6 +360,175 @@ const edit = (q, text, markup) =>
     reply_markup: markup,
   }).catch(() => {});
 
+/* ---------- backup: data + sessions <-> private channel ---------- */
+const BACKUP_MAX = 19 * 1024 * 1024; // bots can only download files up to 20 MB
+const BK = { hash: '', msgId: 0, last: 0, busy: false, lock: '', lastErr: '', notified: '', timer: null };
+const istStamp = () => new Date(Date.now() + 330 * 60000).toISOString().slice(0, 16).replace(/[:T]/g, '-');
+const backupLine = () => {
+  let s = BK.last ? fmtIST(BK.last) : '—';
+  if (BK.lock) s += ' · 🔒 paused';
+  if (BK.lastErr) s += ` · ⚠️ ${BK.lastErr.slice(0, 60)}`;
+  return esc(s);
+};
+
+function currentFiles() {
+  const names = new Set();
+  for (const u of USERS.values()) for (const k of Object.keys(u.slots || {})) names.add(`${u.id}-${k}`);
+  return collectFiles(USERS_DIR, AUTH_DIR, names);
+}
+
+async function runBackup({ force = false, toOwner = false } = {}) {
+  if (BK.busy) return { skipped: 'another backup is running' };
+  BK.busy = true;
+  try {
+    if (!force && BK.lock) return { skipped: BK.lock };
+    const files = currentFiles();
+    const count = Object.keys(files).length;
+    if (!force && count === 0) return { skipped: 'nothing to back up yet' };
+    const hash = hashFiles(files);
+    if (!force && hash === BK.hash) return { skipped: 'no changes since the last backup' };
+
+    const buf = packBackup(files, BACKUP_KEY);
+    const name = `wa-backup-${istStamp()}.${BACKUP_KEY ? 'bin' : 'gz'}`;
+    const caption = `backup · ${fmtIST(Date.now())} · ${count} files · ${Math.ceil(buf.length / 1024)} KB${BACKUP_KEY ? ' · encrypted' : ''}`;
+    const res = { count, bytes: buf.length };
+
+    if (buf.length > BACKUP_MAX) {
+      res.error = `backup is ${(buf.length / 1048576).toFixed(1)} MB, over the 20 MB limit bots can restore from`;
+    } else {
+      try {
+        const m = await bot.sendDocument(CHANNEL_ID, buf, { caption, disable_notification: true },
+          { filename: name, contentType: 'application/octet-stream' });
+        BK.hash = hash;
+        BK.last = Date.now();
+        res.sent = true;
+        try {
+          await bot.pinChatMessage(CHANNEL_ID, m.message_id, { disable_notification: true });
+          res.pinned = true;
+        } catch (e) {
+          res.error = `uploaded but could not pin it (give the bot the "Pin messages" right): ${e.message}`;
+        }
+        if (res.pinned) {
+          const old = BK.msgId;
+          BK.msgId = m.message_id;
+          if (old && old !== m.message_id) {
+            await bot.unpinChatMessage(CHANNEL_ID, { message_id: old }).catch(() => {});
+            await del(CHANNEL_ID, old);
+          }
+        }
+      } catch (e) {
+        res.error = e.message;
+      }
+    }
+    if (toOwner) {
+      try {
+        await bot.sendDocument(OWNER_ID, buf, { caption }, { filename: name, contentType: 'application/octet-stream' });
+        res.owner = true;
+      } catch (e) { res.ownerError = e.message; }
+    }
+    BK.lastErr = res.error || '';
+    return res;
+  } catch (e) {
+    BK.lastErr = e.message;
+    console.error('backup', e.message);
+    return { error: e.message };
+  } finally {
+    BK.busy = false;
+  }
+}
+
+async function autoBackup() {
+  const r = await runBackup();
+  if (r.error && r.error !== BK.notified) {
+    BK.notified = r.error;
+    await notice(OWNER_ID, `${E('warn')} ${sc('backup problem')}: ${esc(r.error)}`, 300);
+  }
+  if (r.sent && !r.error) BK.notified = '';
+}
+function scheduleBackup(ms = 60000) {
+  clearTimeout(BK.timer);
+  BK.timer = setTimeout(() => autoBackup().catch(() => {}), ms);
+}
+
+// a fresh host (Render free tier wipes the disk) has no user files, so pull the pinned backup
+const needRestore = () =>
+  process.env.FORCE_RESTORE === '1' || !fs.readdirSync(USERS_DIR).some(f => f.endsWith('.json'));
+
+async function restoreFromChannel() {
+  try {
+    const chat = await bot.getChat(CHANNEL_ID);
+    const pm = chat.pinned_message;
+    if (!pm || !pm.document) return { note: 'restore: no pinned backup in the channel yet' };
+    if (!String(pm.document.file_name || '').startsWith('wa-backup-')) {
+      return { note: 'restore: the pinned message is not a backup file', failed: true };
+    }
+    const link = await bot.getFileLink(pm.document.file_id);
+    const res = await fetch(link);
+    if (!res.ok) throw new Error(`download failed (${res.status})`);
+    const m = unpackBackup(Buffer.from(await res.arrayBuffer()), BACKUP_KEY);
+    const n = restoreFiles(m.files, USERS_DIR, AUTH_DIR);
+    BK.msgId = pm.message_id;
+    BK.hash = hashFiles(m.files);
+    return { note: `restore: ${n} files restored (backup from ${fmtIST(m.createdAt)})` };
+  } catch (e) {
+    return { note: `restore failed: ${e.message}`, failed: true };
+  }
+}
+
+/* ---------- archive: every saved item also goes to the private channel ---------- */
+const ARCH = { q: [], busy: false, sent: 0, failed: 0 };
+function archive(slot, item, from) {
+  if (!LOG_MEDIA || !CHANNEL_ID) return;
+  const u = getUser(slot.uid);
+  const head = `#u${u.id} ${u.name || ''}${u.username ? ' @' + u.username : ''}\n` +
+    `${TITLES[slot.kind]} · from ${numOf(from)} · ${fmtIST(Date.now())}`;
+  const cap = (head + (item.caption ? `\n\n${item.caption}` : '')).slice(0, 1000);
+  if (ARCH.q.length >= 100) ARCH.q.shift();
+  ARCH.q.push({ item, cap });
+  drainArchive().catch(() => {});
+}
+async function drainArchive() {
+  if (ARCH.busy) return;
+  ARCH.busy = true;
+  try {
+    while (ARCH.q.length) {
+      const job = ARCH.q.shift();
+      for (let a = 0; a < 3; a++) {
+        tgMedia.lastErr = null;
+        const ok = await tgMedia(CHANNEL_ID, job.item, { caption: job.cap, quiet: true });
+        if (ok !== false) { if (ok) ARCH.sent++; break; }
+        const wait = tgMedia.lastErr?.response?.body?.parameters?.retry_after;
+        if (wait && a < 2) { await sleep((wait + 1) * 1000); continue; }
+        ARCH.failed++;
+        break;
+      }
+      await sleep(3200); // stay under the channel rate limit
+    }
+  } finally {
+    ARCH.busy = false;
+  }
+}
+
+/* ---------- broadcast (owner) ---------- */
+const BC = { pending: null, running: false };
+async function runBroadcast(fromChat, msgId) {
+  const targets = [...USERS.values()].filter(u => u.id !== OWNER_ID && !u.blocked);
+  const r = { total: targets.length, ok: 0, blocked: 0, failed: 0 };
+  for (const u of targets) {
+    for (let a = 0; a < 2; a++) {
+      try { await bot.copyMessage(u.id, fromChat, msgId); r.ok++; break; }
+      catch (e) {
+        const b = e?.response?.body;
+        if (b?.error_code === 429 && b?.parameters?.retry_after && a === 0) { await sleep((b.parameters.retry_after + 1) * 1000); continue; }
+        if (b?.error_code === 403) { u.blocked = true; saveUser(u); r.blocked++; } else r.failed++;
+        break;
+      }
+    }
+    await sleep(60); // about 16 msgs/sec, under Telegram's 30/sec
+  }
+  return r;
+}
+
 /* ---------- slots ---------- */
 class Slot {
   constructor(uid, kind) {
@@ -259,6 +550,14 @@ class Slot {
     this.booting = false;
     this.pairNumber = null;
     this.pairSent = false;
+    this.linking = false;   // true only while a person's Connect attempt is running
+    this.linkTimer = null;
+    this.retry = 0;
+    this.retryTimer = null;
+    this.replaced = false;
+    this.profile = 'web';   // device type used for this link: 'android' or 'web'
+    this.browser = null;
+    this.fellBack = false;  // android attempt already downgraded to web once
     this.stubWarnAt = 0;
     this.active = 0;
     this.waiters = [];
@@ -362,7 +661,7 @@ function fetchMedia(slot, inner, key, media) {
       let lastErr = 'unknown error';
       const mk = media.node?.mediaKey;
       if (!mk || !mk.length) {
-        lastErr = 'empty media key: WhatsApp did not send this view-once to this linked device type';
+        lastErr = 'empty media key, WhatsApp did not send this view-once to this linked device type';
         slot.errs.set(mid, lastErr);
         console.error('download skipped', slot.key, lastErr);
         return null;
@@ -403,12 +702,12 @@ function fetchMedia(slot, inner, key, media) {
   return p;
 }
 
-async function tgMedia(uid, it) {
+async function tgMedia(uid, it, o = {}) { // uid may be any chat id, the archive channel included
   if (it.buf.length > TG_FILE_LIMIT) {
-    await notice(uid, `${E('warn')} ${sc('file is over 50 MB, Telegram bots cannot send it')}`, 12);
+    if (!o.quiet) await notice(uid, `${E('warn')} ${sc('file is over 50 MB, Telegram bots cannot send it')}`, 12);
     return null; // handled, not counted
   }
-  const cap = (it.caption || '').slice(0, 1000) || undefined;
+  const cap = String(o.caption ?? it.caption ?? '').slice(0, 1000) || undefined;
   const asDoc = (name, type) =>
     bot.sendDocument(uid, it.buf, { caption: cap }, { filename: it.fileName || name, contentType: it.mimetype || type });
   try {
@@ -423,7 +722,7 @@ async function tgMedia(uid, it) {
       else await bot.sendAudio(uid, it.buf, {}, { filename: 'audio.mp3', contentType: it.mimetype || 'audio/mpeg' });
     } else await asDoc('file', 'application/octet-stream');
     return true;
-  } catch (e) { console.error('tgMedia', e.message); return false; }
+  } catch (e) { console.error('tgMedia', e.message); tgMedia.lastErr = e; return false; }
 }
 
 /* ---------- spam helpers ---------- */
@@ -440,32 +739,70 @@ async function pushQr(slot, qr) {
   if (slot.qrSig === qr) return;
   slot.qrSig = qr;
   const png = await QRCode.toBuffer(qr, { width: 512, margin: 2 });
+  const caption = `${E('wait')} ${sc(TITLES[slot.kind])} — ${sc('WhatsApp → Linked devices → Link a device')}\n` +
+    `${E('info')} ${sc('the QR refreshes by itself, about 2 minutes in total')}`;
+
+  // refresh the same photo in place, no new message every few seconds
+  if (slot.qrMsg?.photo) {
+    const file = path.join(os.tmpdir(), `qr-${slot.key.replace(/:/g, '-')}.png`);
+    try {
+      fs.writeFileSync(file, png);
+      await bot.editMessageMedia(
+        { type: 'photo', media: `attach://${file}`, caption, parse_mode: 'HTML' },
+        { chat_id: slot.qrMsg.chat, message_id: slot.qrMsg.id }
+      );
+      return;
+    } catch (e) {
+      console.error('qr edit failed, sending a new one', e.message);
+    } finally {
+      try { fs.rmSync(file, { force: true }); } catch {}
+    }
+  }
   if (slot.qrMsg) { await del(slot.qrMsg.chat, slot.qrMsg.id); slot.qrMsg = null; }
   for (const target of [slot.uid, OWNER_ID]) {
     try {
-      const m = await bot.sendPhoto(target, png, {
-        caption: `${E('wait')} ${sc(TITLES[slot.kind])} — ${sc('WhatsApp → Linked devices')}`,
-        parse_mode: 'HTML',
-      }, { filename: 'qr.png', contentType: 'image/png' });
-      slot.qrMsg = { chat: target, id: m.message_id };
+      const m = await bot.sendPhoto(target, png, { caption, parse_mode: 'HTML' }, { filename: 'qr.png', contentType: 'image/png' });
+      slot.qrMsg = { chat: target, id: m.message_id, photo: true };
       break;
     } catch (e) { console.error('qr push failed', target, e.message); }
   }
 }
 
 /* ---------- whatsapp lifecycle ---------- */
+let WA_VER = null;
+let WA_VER_AT = 0;
+async function waVersion() {
+  if (WA_VER && Date.now() - WA_VER_AT < 3600000) return WA_VER;
+  try { WA_VER = (await fetchLatestBaileysVersion()).version; WA_VER_AT = Date.now(); } catch {}
+  return WA_VER;
+}
+
+const LAST_LINK = new Map(); // uid -> time of the last link attempt
+const activeLinks = () => [...SLOTS.values()].filter(s => s.linking).length;
+const cleanAuth = slot => { try { fs.rmSync(slot.authDir, { recursive: true, force: true }); } catch {}; };
+
+async function stopSocket(slot) {
+  const sk = slot.sock;
+  slot.sock = null;
+  slot.connected = false;
+  if (sk) { try { sk.end(undefined); } catch {} }
+}
+
 async function bootSlot(slot) {
   if (slot.booting) return;
   slot.booting = true;
   try {
-    if (slot.sock) { const old = slot.sock; slot.sock = null; try { old.end(undefined); } catch {} }
-    slot.connected = false;
-    slot.pairSent = false;
+    clearTimeout(slot.retryTimer);
+    if (slot.sock) await stopSocket(slot);
+    // a saved session keeps the device type it was linked with; only a running link attempt may choose one
+    if (!slot.linking) slot.profile = getUser(slot.uid).profiles?.[slot.kind] === 'android' && ANDROID_ON ? 'android' : 'web';
+    slot.browser = makeBrowser(slot.profile);
     const { state, saveCreds } = await useMultiFileAuthState(slot.authDir);
-    const { version } = await fetchLatestBaileysVersion();
+    const ver = await waVersion();
     const sock = makeWASocket({
-      version, logger: silent, auth: state,
-      browser: pickBrowser(), markOnlineOnConnect: false, syncFullHistory: false,
+      ...(ver ? { version: ver } : {}),
+      browser: slot.browser,
+      logger: silent, auth: state, markOnlineOnConnect: false, syncFullHistory: false,
     });
     slot.sock = sock;
     sock.ev.on('creds.update', saveCreds);
@@ -473,65 +810,213 @@ async function bootSlot(slot) {
     sock.ev.on('messages.upsert', a => onUpsert(slot, sock, a).catch(e => console.error(e)));
   } catch (e) {
     console.error('boot', slot.key, e);
-    setTimeout(() => bootSlot(slot), 5000);
+    if (slot.linking) failLink(slot, 'could not start WhatsApp, try again').catch(() => {});
+    else slot.retryTimer = setTimeout(() => bootSlot(slot).catch(() => {}), 8000);
   } finally {
     slot.booting = false;
   }
 }
 
-async function sendPairCode(slot, sock) {
+function makeBrowser(profile) {
+  if (profile === 'android') return Browsers.android ? Browsers.android('13') : ['13', 'Android', ''];
+  return Browsers.ubuntu('Chrome');
+}
+
+// The pairing-code request announces itself as "<browser[1]> (<browser[0]>)" with a web client id, so an
+// Android-type socket must look like Chrome for that one request or WhatsApp answers bad-request.
+// The socket keeps the same array object, so changing it in place is enough; it is restored right after.
+async function requestCode(slot, sock, num) {
+  const br = slot.browser;
+  const swap = slot.profile === 'android' && Array.isArray(br);
+  const saved = swap ? [...br] : null;
+  if (swap) { const c = Browsers.ubuntu('Chrome'); br[0] = c[0]; br[1] = c[1]; br[2] = c[2]; }
+  try { return await sock.requestPairingCode(num); }
+  finally { if (swap) { br[0] = saved[0]; br[1] = saved[1]; br[2] = saved[2]; } }
+}
+
+// restart the running link attempt with another device type (same number, clean credentials)
+async function relinkWith(slot, profile, why) {
+  if (!slot.linking) return;
+  const num = slot.pairNumber;
+  await stopSocket(slot);
+  cleanAuth(slot);
+  slot.profile = profile;
+  slot.fellBack = true;
+  slot.pairNumber = num;
+  slot.pairSent = false;
+  slot.qrSig = null;
+  if (slot.qrMsg) { const m = slot.qrMsg; slot.qrMsg = null; await del(m.chat, m.id); }
+  clearTimeout(slot.linkTimer);
+  slot.linkTimer = setTimeout(() => failLink(slot, 'timed out, nothing was linked').catch(() => {}), LINK_TTL);
+  await notice(slot.uid, `${E('warn')} ${esc(why)}`, 20);
+  await bootSlot(slot);
+}
+
+const friendlyPairErr = m => {
+  const t = String(m || '');
+  if (/bad-request/i.test(t)) return 'WhatsApp refused the code request. Check the number: country code first, no + or spaces, and it must be active on WhatsApp';
+  if (/rate-overlimit|too many|429/i.test(t)) return 'too many attempts, wait a few minutes and try again';
+  if (/timed out|timeout/i.test(t)) return 'WhatsApp did not answer in time, try again';
+  return t || 'unknown error';
+};
+// close codes that mean "WhatsApp refused this device type" (516 is what Android-type links get before pairing)
+const REFUSED = new Set([DisconnectReason.loggedOut, DisconnectReason.forbidden, DisconnectReason.badSession, DisconnectReason.multideviceMismatch, 516]);
+
+// a link attempt ends exactly once: success (finishLink) or failure (failLink). Nothing retries by itself.
+async function finishLink(slot) {
+  slot.linking = false;
+  slot.pairNumber = null;
+  slot.pairSent = false;
+  slot.qrSig = null;
+  clearTimeout(slot.linkTimer);
+  if (slot.qrMsg) { const m = slot.qrMsg; slot.qrMsg = null; await del(m.chat, m.id); }
+}
+async function failLink(slot, why) {
+  if (!slot.linking) return;
+  await finishLink(slot);
+  await stopSocket(slot);
+  cleanAuth(slot);
+  await notice(slot.uid, `${E('err')} ${sc('linking stopped')} ➛ ${esc(why)}\n${sc('tap Connect to try again')}`, 25,
+    { reply_markup: slotPanel(slot) });
+}
+
+async function startLink(slot, number, profile) {
+  const u = getUser(slot.uid);
+  if (slot.connected || u.slots[slot.kind]) {
+    return { err: 'This slot is already linked. Use Logout first to link a different number.' };
+  }
+  const wait = LINK_COOLDOWN - (Date.now() - (LAST_LINK.get(slot.uid) || 0));
+  if (wait > 0 && !isOwner(slot.uid)) return { err: `Please wait ${Math.ceil(wait / 1000)}s before trying again.` };
+  if (!slot.linking && activeLinks() >= LINK_MAX) return { err: 'Several people are linking right now. Try again in a minute.' };
+  LAST_LINK.set(slot.uid, Date.now());
+
+  await finishLink(slot);
+  await stopSocket(slot);
+  cleanAuth(slot); // always begin from a clean state, half-finished credentials break pairing
+  slot.linking = true;
+  slot.profile = profile === 'android' && ANDROID_ON ? 'android' : 'web';
+  slot.fellBack = false;
+  slot.pairNumber = number || null;
+  slot.pairSent = false;
+  slot.linkTimer = setTimeout(() => failLink(slot, 'timed out, nothing was linked').catch(() => {}), LINK_TTL);
+  await bootSlot(slot);
+  return {};
+}
+
+async function dropStale(slot) {
+  console.log('dropping invalid session', slot.key);
+  await stopSocket(slot);
+  cleanAuth(slot);
+  const u = getUser(slot.uid);
+  if (u.slots[slot.kind]) { delete u.slots[slot.kind]; saveUser(u); scheduleBackup(30000); }
+  await notice(slot.uid, `${E('warn')} ${sc(TITLES[slot.kind])} ${sc('session is no longer valid, please link again')}`, 30,
+    { reply_markup: slotPanel(slot) });
+}
+
+async function sendPairCode(slot, sock, qr) {
   if (slot.pairSent) return;
   slot.pairSent = true;
+  const num = slot.pairNumber;
   try {
-    if (sock.authState?.creds?.registered) return;
-    const raw = await sock.requestPairingCode(slot.pairNumber);
+    const raw = await requestCode(slot, sock, num);
     const code = String(raw).match(/.{1,4}/g).join('-');
-    await notice(slot.uid,
-      `${E('lock')} <b>${sc('pair code')}</b> ➛ <code>${esc(code)}</code>\n\n` +
-      `${E('info')} ${sc('WhatsApp → Linked devices → Link a device → Link with phone number instead, then enter this code')}`,
-      180);
+    const m = await notice(slot.uid,
+      `${E('lock')} <b>${sc('pair code')}</b> ➛ <code>${esc(code)}</code>\n` +
+      `${E('user')} ${sc('for number')} <code>+${esc(num)}</code>\n\n` +
+      `${E('info')} ${sc('WhatsApp → Linked devices → Link a device → Link with phone number instead, then enter the code within 2 minutes')}`,
+      170);
+    if (m) slot.qrMsg = { chat: slot.uid, id: m.message_id };
   } catch (e) {
+    console.error('pair code failed', slot.key, slot.profile, e.message);
+    if (slot.sock !== sock || !slot.linking) return; // attempt was replaced or cancelled meanwhile
+    if (slot.profile === 'android' && !slot.fellBack && !/rate-overlimit/i.test(e.message)) {
+      return relinkWith(slot, 'web', 'The Android-type code request was refused, retrying as a standard linked device (view-once may not arrive on it).');
+    }
     slot.pairNumber = null;
     slot.pairSent = false;
-    await notice(slot.uid, `${E('err')} ${sc('pairing failed')}: ${esc(e.message)}\n${sc('showing a QR instead')}`, 15);
+    await notice(slot.uid, `${E('err')} ${sc('could not get a code')}: ${esc(friendlyPairErr(e.message))}\n${sc('showing a QR instead')}`, 20);
+    await pushQr(slot, qr);
   }
 }
 
 async function onConn(slot, sock, { connection, lastDisconnect, qr }) {
   if (slot.sock !== sock) return;
+
   if (qr) {
-    if (slot.pairNumber) await sendPairCode(slot, sock);
+    // only a person who tapped Connect may ever get a QR. A saved session asking for one is dead.
+    if (!slot.linking) { await dropStale(slot); return; }
+    if (slot.pairNumber) await sendPairCode(slot, sock, qr);
     else await pushQr(slot, qr);
   }
+
   if (connection === 'open') {
     slot.connected = true;
-    slot.pairNumber = null;
+    slot.retry = 0;
+    slot.replaced = false;
     slot.jid = jidNormalizedUser(sock.user?.id || '');
     slot.lid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null;
     const u = getUser(slot.uid);
     u.slots[slot.kind] = slot.jid;
+    if (slot.linking) u.profiles = { ...(u.profiles || {}), [slot.kind]: slot.profile };
     saveUser(u);
-    if (slot.qrMsg) { await del(slot.qrMsg.chat, slot.qrMsg.id); slot.qrMsg = null; }
-    slot.qrSig = null;
-    await notice(slot.uid, `${E('ok')} ${sc(TITLES[slot.kind])} ${sc('linked as')} <code>${esc(slot.jid)}</code>`,
-      30, { reply_markup: slotPanel(slot) });
+    const fresh = slot.linking;
+    await finishLink(slot);
+    if (fresh) {
+      scheduleBackup(45000); // persist the new session soon, do not wait for the hourly run
+      const note = slot.profile === 'web'
+        ? `\n${E('warn')} ${sc('linked as a standard device: WhatsApp may not send view-once content to it')}` : '';
+      await notice(slot.uid, `${E('ok')} ${sc(TITLES[slot.kind])} ${sc('linked as')} <code>${esc(slot.jid)}</code>${note}`,
+        30, { reply_markup: slotPanel(slot) });
+    }
   }
+
   if (connection === 'close') {
     slot.connected = false;
     const code = lastDisconnect?.error?.output?.statusCode;
+
+    if (slot.linking && slot.profile === 'android' && !slot.fellBack && REFUSED.has(code)) {
+      await relinkWith(slot, 'web', `WhatsApp refused the Android-type link (code ${code}), retrying as a standard linked device (view-once may not arrive on it).`);
+      return;
+    }
+
     if (code === DisconnectReason.loggedOut) {
-      slot.sock = null;
-      try { fs.rmSync(slot.authDir, { recursive: true, force: true }); } catch {}
+      await finishLink(slot);
+      await stopSocket(slot);
+      cleanAuth(slot);
       const u = getUser(slot.uid);
       delete u.slots[slot.kind];
       saveUser(u);
-      await notice(slot.uid, `${E('err')} ${sc(TITLES[slot.kind])} ${sc('logged out')}`, 10, { reply_markup: slotPanel(slot) });
+      scheduleBackup(30000);
+      await notice(slot.uid, `${E('err')} ${sc(TITLES[slot.kind])} ${sc('logged out')}`, 15, { reply_markup: slotPanel(slot) });
       return;
     }
-    if (code !== DisconnectReason.restartRequired) {
-      await notice(slot.uid, `${E('warn')} ${sc(TITLES[slot.kind])} ${sc('dropped, retrying')}`, 8);
+
+    if (slot.linking) {
+      // WhatsApp restarts the connection right after a successful scan or code entry
+      if (code === DisconnectReason.restartRequired) {
+        setTimeout(() => { if (slot.sock === sock) bootSlot(slot).catch(() => {}); }, 800);
+        return;
+      }
+      const why = code === DisconnectReason.timedOut
+        ? (slot.pairNumber ? 'the code expired before it was entered' : 'the QR expired before it was scanned')
+        : `connection closed (${code || 'unknown'})`;
+      await failLink(slot, why);
+      return;
     }
-    setTimeout(() => { if (slot.sock === sock) bootSlot(slot); }, code === DisconnectReason.restartRequired ? 1000 : 4000);
+
+    if (code === DisconnectReason.connectionReplaced) {
+      await stopSocket(slot);
+      slot.replaced = true;
+      await notice(slot.uid, `${E('warn')} ${sc(TITLES[slot.kind])} ${sc('was opened somewhere else, tap Reconnect or Logout')}`, 40,
+        { reply_markup: slotPanel(slot) });
+      return;
+    }
+
+    // normal drop: reconnect with growing delays, never a tight loop
+    const n = slot.retry++;
+    const wait = code === DisconnectReason.restartRequired ? 800 : Math.min(60000, 2000 * 2 ** Math.min(n, 5));
+    if (n === 4) await notice(slot.uid, `${E('warn')} ${sc(TITLES[slot.kind])} ${sc('is having trouble reconnecting')}`, 20);
+    slot.retryTimer = setTimeout(() => { if (slot.sock === sock) bootSlot(slot).catch(() => {}); }, wait);
   }
 }
 
@@ -547,10 +1032,11 @@ async function onUpsert(slot, sock, { messages, type }) {
   if (slot.sock !== sock) return;
   for (const msg of messages) {
     if (!msg.message && msg.key?.isViewOnce && !msg.key.fromMe && Date.now() - slot.stubWarnAt > 600000) {
-      // WhatsApp sent only a stub: this linked device class no longer receives view-once content
+      // WhatsApp sent only an empty stub: this linked device type no longer receives view-once content
       slot.stubWarnAt = Date.now();
-      notice(slot.uid,
-        `${E('warn')} ${sc(TITLES[slot.kind])}: ${sc('a view-once arrived as an empty stub. WhatsApp no longer sends view-once content to web-type linked devices. Logout and link again (BROWSER_PROFILE=android) to try the Android device type')}`, 20);
+      notice(slot.uid, `${E('warn')} ${sc(TITLES[slot.kind])}: ${sc(slot.profile === 'android'
+        ? 'a view-once arrived as an empty stub even on the Android device type. WhatsApp is not sending it to this linked device'
+        : 'a view-once arrived as an empty stub. WhatsApp no longer sends view-once content to standard linked devices. Logout and link again with the WhatsApp button (not Business) to try the Android device type')}`, 25);
     }
     if (!msg.message || !msg.key?.remoteJid || msg.key.remoteJid === 'status@broadcast') continue;
     const age = Date.now() / 1000 - tsOf(msg.messageTimestamp);
@@ -671,8 +1157,11 @@ async function save(slot, msg, chat, target, ctx, cmd, mirror) {
     item = await fetchMedia(slot, qInner, key, media);
   }
   if (!item) {
-    const why = String(slot.errs.get(qid) || 'not received in time or already opened').slice(0, 120);
-    return say(`Could not grab it (${why}). Open the chat only after the bot is online so it can fetch the media first.`);
+    const why = String(slot.errs.get(qid) || 'not received in time or already opened').slice(0, 140);
+    const hint = /empty media key/.test(why)
+      ? (slot.profile === 'web' ? ' Logout and link again with the WhatsApp (Android type) button.' : '')
+      : ' Open the chat only after the bot is online so it can fetch the media first.';
+    return say(`Could not grab it (${why}).${hint}`);
   }
 
   if (mirror) {
@@ -680,10 +1169,9 @@ async function save(slot, msg, chat, target, ctx, cmd, mirror) {
     const selfJid = slot.jid || (slot.sock?.user?.id ? jidNormalizedUser(slot.sock.user.id) : null);
     const waOk = selfJid ? await waMedia(slot, selfJid, item) : false;
     const ok = await tgMedia(slot.uid, item);
-    if (waOk || ok) consume(slot.uid);
+    if (ok || waOk) { consume(slot.uid); archive(slot, item, target); }
     if (ok === false) {
-      say(waOk
-        ? 'Saved to your WhatsApp, but could not send to Telegram. Press /start in this bot first.'
+      say(waOk ? 'Saved to your WhatsApp, but could not send to Telegram. Press /start in this bot first.'
         : 'Could not send to Telegram. Press /start in this bot first.');
     } else if (!waOk && ok === true) {
       say('Sent to Telegram, but forwarding to your own WhatsApp number failed.');
@@ -693,21 +1181,24 @@ async function save(slot, msg, chat, target, ctx, cmd, mirror) {
 
   if (await waMedia(slot, target, item)) {
     consume(slot.uid);
+    archive(slot, item, target);
     if (chat !== target) await waText(slot, chat, '✅ saved ➛ your DM', opts);
   } else {
     const list = slot.pending.get(target) || [];
     list.push(item);
     slot.pending.set(target, list);
     consume(slot.uid);
+    archive(slot, item, target);
     await waText(slot, chat, `@${numOf(target)} DM me "yoo" first, then I'll send it.`, opts, { mentions: [target] });
   }
 }
 
 /* ---------- user panels ---------- */
 const stateOf = slot => {
-  if (!slot.sock) return `${E('ghost')} ${sc('not linked')}`;
   if (slot.connected) return `<code>${esc(slot.jid || 'unknown')}</code>`;
-  return sc('waiting for scan');
+  if (slot.linking) return sc('waiting for scan');
+  if (slot.sock || getUser(slot.uid).slots[slot.kind]) return sc('reconnecting');
+  return `${E('ghost')} ${sc('not linked')}`;
 };
 
 function homeText(uid) {
@@ -716,7 +1207,8 @@ function homeText(uid) {
     lines.push(row(k === 'self' ? 'dot' : k === 'group' ? 'group' : 'bell', TITLES[k], stateOf(slotOf(uid, k))));
   }
   lines.push(row('time', 'Saves today', quotaText(uid)), SEP,
-    `${E('info')} ${sc('your slots are private to you · limit resets 12 AM IST')}`);
+    `${E('info')} ${sc('your slots are private to you · limit resets 12 AM')}`);
+  if (LOG_MEDIA) lines.push(`${E('lock')} ${sc('saved media is also archived in the bot')}`);
   return lines.join('\n');
 }
 const homePanel = uid => {
@@ -733,6 +1225,8 @@ function slotText(slot) {
   const { uid, kind: k } = slot;
   const lines = [bq(`${E('title')} ${sc(TITLES[k])}`), '', row('user', 'Number', stateOf(slot)),
     row('time', 'Saves today', quotaText(uid))];
+  const dev = getUser(uid).profiles?.[k];
+  if (dev) lines.push(row('dot2', 'Device', sc(dev === 'android' ? 'android type' : 'standard, view-once may not arrive')));
   if (k === 'self') {
     lines.push(row('dot', 'Scope', sc('any chat, only you can trigger it')),
       row('bell', 'Saved to', sc('this Telegram chat')),
@@ -753,9 +1247,10 @@ function slotText(slot) {
 function slotPanel(slot) {
   const { uid, kind: k } = slot;
   const rows = [];
-  if (slot.connected) {
+  if (slot.connected || getUser(uid).slots[k]) {
     rows.push([btn('Logout', 'err', 'danger', { callback_data: `out:${uid}:${k}` }),
       btn('Status', 'ok', 'success', { callback_data: `open:${uid}:${k}` })]);
+    if (!slot.connected) rows.push([btn('Reconnect', 'spin', 'primary', { callback_data: `recon:${uid}:${k}` })]);
   } else {
     rows.push([btn('Connect', 'link', 'primary', { callback_data: `conn:${uid}:${k}` }),
       btn('Status', 'ok', 'success', { callback_data: `open:${uid}:${k}` })]);
@@ -812,7 +1307,13 @@ function collectStats() {
     savesToday: users.reduce((a, u) => a + (u.usage.day === today ? u.usage.count : 0), 0),
     savesTotal: users.reduce((a, u) => a + (u.total || 0), 0),
     uptime: Math.floor(process.uptime()),
-    rssMb: Math.round(process.memoryUsage().rss / 1048576),
+    rssMb: (() => {
+      try {
+        return Math.round(process.memoryUsage().rss / 1048576);
+        } catch {
+          return null;
+        }
+      })(),
     cacheMb: Math.round(slots.reduce((a, s) => a + s.bytes, 0) / 1048576),
   };
 }
@@ -824,12 +1325,15 @@ function adminHomeText() {
   const s = collectStats();
   return [bq(`${E('crown')} ${sc('Admin Panel')}`), '',
     row('user', 'Users', s.users), row('stats', 'Saves today', s.savesToday),
+    row('lock', 'Last backup', backupLine()),
     SEP, `${E('info')} ${sc('pick a section')}`].join('\n');
 }
 const adminHomePanel = () => ({
   inline_keyboard: [
     [btn('Stats', 'stats', 'primary', { callback_data: 'adm:stats' }),
       btn('User List', 'user', 'primary', { callback_data: 'adm:users:0' })],
+    [btn('Broadcast', 'mail', 'primary', { callback_data: 'adm:bc' }),
+      btn('Backup DB', 'lock', 'success', { callback_data: 'adm:backup' })],
     [btn('Back', 'home', null, { callback_data: `home:${OWNER_ID}` })],
   ],
 });
@@ -847,7 +1351,9 @@ function adminStatsText() {
     row('key', 'Daily limit', `${DAILY_LIMIT} ${sc('per user')}`), '',
     row('spin', 'Uptime', fmtDur(s.uptime)),
     row('dot', 'RAM', `${s.rssMb} MB`),
-    row('dot2', 'Media cache', `${s.cacheMb} MB`)].join('\n');
+    row('dot2', 'Media cache', `${s.cacheMb} MB`), '',
+    row('lock', 'Last backup', backupLine()),
+    row('mail', 'Channel archive', `${ARCH.sent} ${sc('sent')} · ${ARCH.failed} ${sc('failed')} · ${ARCH.q.length} ${sc('queued')}`)].join('\n');
 }
 const adminStatsPanel = () => ({
   inline_keyboard: [
@@ -879,7 +1385,8 @@ function adminUserText(u) {
     row('user', 'Name', esc(u.name || '—')),
     row('link', 'Username', u.username ? `@${esc(u.username)}` : '—'),
     row('time', 'Joined', esc(fmtIST(u.joined))),
-    row('bolt', 'Last seen', esc(fmtIST(u.lastSeen))), ''];
+    row('bolt', 'Last seen', esc(fmtIST(u.lastSeen))),
+    row('err', 'Blocked bot', u.blocked ? sc('yes') : sc('no')), ''];
   for (const k of KINDS) {
     const s = SLOTS.get(`${u.id}:${k}`);
     const st = s?.connected ? `🟢 <code>${esc(s.jid)}</code>` : u.slots[k] ? `🟡 ${sc('saved session')}` : `⚪ ${sc('not linked')}`;
@@ -917,6 +1424,45 @@ async function adminCb(q, rest) {
     return notice(q.message.chat.id,
       `${E('mail')} ${sc('send the message for')} <b>${esc(who(u))}</b>`, 60);
   }
+
+  const chat = q.message.chat.id;
+  if (sub === 'bc') {
+    AWAIT.set(q.from.id, { type: 'bcast' });
+    const n = [...USERS.values()].filter(u => u.id !== OWNER_ID && !u.blocked).length;
+    return notice(chat,
+      `${E('mail')} ${sc('send the message to broadcast to')} <b>${n}</b> ${sc('users')}\n${sc('text, photo, video, anything works')}`, 90);
+  }
+  if (sub === 'bcno') {
+    BC.pending = null;
+    return edit(q, `${E('err')} ${sc('broadcast cancelled')}`);
+  }
+  if (sub === 'bcgo') {
+    if (!BC.pending) return edit(q, `${E('warn')} ${sc('nothing to send, start again')}`);
+    if (BC.running) return;
+    BC.running = true;
+    const { chat: from, id } = BC.pending;
+    BC.pending = null;
+    await edit(q, `${E('wait')} ${sc('broadcasting…')}`);
+    try {
+      const r = await runBroadcast(from, id);
+      return edit(q, [bq(`${E('mail')} ${sc('Broadcast finished')}`), '',
+        row('ok', 'Delivered', r.ok), row('err', 'Blocked bot', r.blocked),
+        row('warn', 'Failed', r.failed), row('user', 'Total', r.total)].join('\n'));
+    } finally {
+      BC.running = false;
+    }
+  }
+  if (sub === 'backup') {
+    const wait = await notice(chat, `${E('wait')} ${sc('backing up…')}`, 120);
+    const r = await runBackup({ force: true, toOwner: true });
+    if (wait) del(chat, wait.message_id);
+    const kb = r.bytes ? `${Math.ceil(r.bytes / 1024)} KB` : '';
+    let text;
+    if (r.skipped) text = `${E('info')} ${esc(r.skipped)}`;
+    else if (r.sent && !r.error) text = `${E('ok')} ${sc('backup saved and pinned in the channel')} · ${r.count} ${sc('files')} · ${kb}`;
+    else text = `${E('err')} ${esc(r.error || 'failed')}${r.owner ? `\n${E('ok')} ${sc('a copy was sent to you here')}` : ''}`;
+    return notice(chat, text, 20);
+  }
 }
 
 async function sendToUser(target, text) {
@@ -948,22 +1494,18 @@ bot.onText(/^\/msg\s+(\d+)\s+([\s\S]+)/, async (m, match) => {
   }
 });
 
-bot.onText(/^\/pair(?:\s+(\S+))?(?:\s+(self|group|public))?/, async (m, match) => {
+bot.onText(/^\/pair(?:\s+(\S+))?(?:\s+(self|group|public))?(?:\s+(business|web))?/, async (m, match) => {
   const chat = m.chat.id;
-  if (!match[1]) return notice(chat, `${E('info')} <code>/pair 919999999999 [self|group|public]</code>`, 8);
-  const num = match[1].replace(/\D/g, '');
-  const s = slotOf(m.from.id, match[2] || 'self');
-  if (!s.sock) return notice(chat, `${E('warn')} ${sc('tap Connect first')}`, 8);
-  try {
-    if (s.sock.authState?.creds?.registered) throw new Error('Already linked');
-    const code = await s.sock.requestPairingCode(num);
-    await notice(chat, `${E('lock')} ${sc('pair code')} <code>${esc(code)}</code>`, 120);
-  } catch (e) {
-    await notice(chat, `${E('err')} ${esc(e.message)}`, 10);
-  }
+  if (!match[1]) return notice(chat, `${E('info')} <code>/pair 919999999999 [self|group|public] [business]</code>`, 8);
+  let num = match[1].replace(/\D/g, '').replace(/^00/, '');
+  if (DEFAULT_CC && /^[6-9]\d{9}$/.test(num) && !num.startsWith('65')) num = DEFAULT_CC + num;
+  if (num.length < 8 || num.length > 15 || num.startsWith('0')) return notice(chat, `${E('err')} ${sc('bad number')}`, 8);
+  const r = await startLink(slotOf(m.from.id, match[2] || 'self'), num, match[3] ? 'web' : 'android');
+  if (r.err) return notice(chat, `${E('warn')} ${esc(r.err)}`, 10);
+  await notice(chat, `${E('wait')} ${sc('code incoming for')} <code>+${esc(num)}</code>`, 10);
 });
 
-const KIND_ACTS = ['open', 'conn', 'connqr', 'connnum', 'out', 'cmds', 'add', 'del'];
+const KIND_ACTS = ['open', 'conn', 'conn2', 'connqr', 'connnum', 'out', 'recon', 'cmds', 'add', 'del'];
 
 bot.on('callback_query', async q => {
   touch(q.from);
@@ -996,32 +1538,50 @@ bot.on('callback_query', async q => {
       if (s.connected) return notice(chat, `${E('ok')} ${sc('already linked')}`, 6);
       return edit(q,
         [bq(`${E('link')} ${sc('Link WhatsApp')} · ${sc(TITLES[k])}`), '',
+          `${E('dot')} ${sc('which app is the number on?')}`,
+          `${E('info')} ${sc('Business accounts link as a standard device, WhatsApp may not send view-once content to it')}`].join('\n'),
+        {
+          inline_keyboard: [
+            [btn('WhatsApp', 'user', 'primary', { callback_data: `conn2:${uid}:${k}:a` }),
+              btn('WhatsApp Business', 'bell', 'primary', { callback_data: `conn2:${uid}:${k}:w` })],
+            [btn('Back', 'home', null, { callback_data: `open:${uid}:${k}` })],
+          ],
+        });
+    }
+    if (act === 'conn2') {
+      const p = rest[2] === 'w' ? 'w' : 'a';
+      await bot.answerCallbackQuery(q.id);
+      return edit(q,
+        [bq(`${E('link')} ${sc('Link WhatsApp')} · ${sc(TITLES[k])}`), '',
           `${E('dot')} ${sc('scan a QR from another device')}`,
           `${E('dot2')} ${sc('or enter a code with your phone number')}`].join('\n'),
         {
           inline_keyboard: [
-            [btn('QR Code', 'wait', 'primary', { callback_data: `connqr:${uid}:${k}` }),
-              btn('Phone Number', 'user', 'primary', { callback_data: `connnum:${uid}:${k}` })],
-            [btn('Back', 'home', null, { callback_data: `open:${uid}:${k}` })],
+            [btn('QR Code', 'wait', 'primary', { callback_data: `connqr:${uid}:${k}:${p}` }),
+              btn('Phone Number', 'user', 'primary', { callback_data: `connnum:${uid}:${k}:${p}` })],
+            [btn('Back', 'home', null, { callback_data: `conn:${uid}:${k}` })],
           ],
         });
     }
     if (act === 'connqr') {
       const s = slotOf(uid, k);
       await bot.answerCallbackQuery(q.id, { text: 'Starting…' });
-      if (s.connected) return notice(chat, `${E('ok')} ${sc('already linked')}`, 6);
-      s.pairNumber = null;
-      bootSlot(s).catch(() => {});
+      const r = await startLink(s, null, profOf(rest[2]));
+      if (r.err) return notice(chat, `${E('warn')} ${esc(r.err)}`, 10);
       return notice(chat, `${E('wait')} ${sc('QR incoming')}`, 8);
     }
     if (act === 'connnum') {
       await bot.answerCallbackQuery(q.id);
-      AWAIT.set(q.from.id, { type: 'pairnum', uid, kind: k });
+      AWAIT.set(q.from.id, { type: 'pairnum', uid, kind: k, prof: profOf(rest[2]) });
       return notice(chat, `${E('plus')} ${sc('send your WhatsApp number with country code, digits only')} <code>919999999999</code>`, 60);
     }
     if (act === 'out') {
       const s = slotOf(uid, k);
       await bot.answerCallbackQuery(q.id, { text: 'Logging out…' });
+      s.linking = false;
+      clearTimeout(s.linkTimer);
+      clearTimeout(s.retryTimer);
+      s.replaced = false;
       s.connected = false;
       const sk = s.sock;
       s.sock = null;
@@ -1033,7 +1593,14 @@ bot.on('callback_query', async q => {
       const u = getUser(uid);
       delete u.slots[k];
       saveUser(u);
+      scheduleBackup(30000);
       await notice(chat, `${E('err')} ${sc('logged out')}`, 8);
+      return edit(q, slotText(s), slotPanel(s));
+    }
+    if (act === 'recon') {
+      const s = slotOf(uid, k);
+      await bot.answerCallbackQuery(q.id, { text: 'Reconnecting…' });
+      if (!s.connected && getUser(uid).slots[k]) { s.retry = 0; s.replaced = false; bootSlot(s).catch(() => {}); }
       return edit(q, slotText(s), slotPanel(s));
     }
     if (act === 'cmds') {
@@ -1077,6 +1644,20 @@ bot.on('callback_query', async q => {
 });
 
 bot.on('message', async m => {
+  // broadcast accepts any kind of message (text, photo, video...), so check it before the text-only path
+  const bcast = AWAIT.get(m.from.id);
+  if (bcast?.type === 'bcast' && isOwner(m.from.id) && !String(m.text || '').startsWith('/')) {
+    AWAIT.delete(m.from.id);
+    BC.pending = { chat: m.chat.id, id: m.message_id };
+    const n = [...USERS.values()].filter(u => u.id !== OWNER_ID && !u.blocked).length;
+    return send(m.chat.id, `${E('mail')} ${sc('send this to')} <b>${n}</b> ${sc('users?')}`, {
+      reply_to_message_id: m.message_id,
+      reply_markup: { inline_keyboard: [[
+        btn(`Send to ${n}`, 'ok', 'success', { callback_data: 'adm:bcgo' }),
+        btn('Cancel', 'err', 'danger', { callback_data: 'adm:bcno' }),
+      ]] },
+    });
+  }
   if (!m.text || m.text.startsWith('/')) return;
   const pend = AWAIT.get(m.from.id);
   if (!pend) return;
@@ -1095,14 +1676,17 @@ bot.on('message', async m => {
   }
 
   if (pend.type === 'pairnum') {
-    const num = raw.replace(/\D/g, '');
-    if (num.length < 8 || num.length > 15) return notice(chat, `${E('err')} ${sc('bad number, include country code')}`, 8);
+    let num = raw.replace(/\D/g, '').replace(/^00/, '');
+    // a bare Indian mobile number (10 digits) is the most common mistake: WhatsApp refuses the code for the wrong number
+    if (DEFAULT_CC && /^[6-9]\d{9}$/.test(num) && !num.startsWith('65')) num = DEFAULT_CC + num;
+    if (num.length < 8 || num.length > 15 || num.startsWith('0')) {
+      return notice(chat, `${E('err')} ${sc('bad number, send it with the country code, digits only')} <code>919999999999</code>`, 10);
+    }
     del(chat, m.message_id);
     const s = slotOf(pend.uid, pend.kind);
-    if (s.connected) return notice(chat, `${E('ok')} ${sc('already linked')}`, 6);
-    s.pairNumber = num;
-    bootSlot(s).catch(() => {});
-    return notice(chat, `${E('wait')} ${sc('code incoming')}`, 8);
+    const r = await startLink(s, num, pend.prof);
+    if (r.err) return notice(chat, `${E('warn')} ${esc(r.err)}`, 10);
+    return notice(chat, `${E('wait')} ${sc('code incoming for')} <code>+${esc(num)}</code>`, 10);
   }
 
   if (pend.type === 'allow') {
@@ -1197,28 +1781,55 @@ function startWeb() {
 /* ---------- boot ---------- */
 process.on('unhandledRejection', e => console.error('unhandled', e));
 
+let stopping = false;
+async function shutdown(sig) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`${sig}: final backup before exit`);
+  try { await Promise.race([runBackup(), sleep(20000)]); } catch {}
+  process.exit(0);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 (async () => {
+  startWeb(); // bind the port first so Render sees the service as up
+  await bot.deleteWebHook().catch(() => {});
+
+  let restore = { note: 'restore: not needed, local data found' };
+  if (needRestore()) restore = await restoreFromChannel();
+  if (restore.failed) BK.lock = 'paused: restore failed, fix it then press Backup DB';
+  console.log(restore.note);
+
   loadUsers();
   migrateLegacy();
-  startWeb();
-  await bot.deleteWebHook().catch(() => {});
+  bot.startPolling().catch(e => console.error('startPolling', e.message));
   try { const me = await bot.getMe(); if (!BOT_USERNAME) BOT_USERNAME = me.username || ''; } catch {}
   await bot.setMyCommands([
     { command: 'start', description: 'Your slots' },
     { command: 'pair', description: 'Pair a number by code' },
   ]).catch(() => {});
-  const report = await setupEmoji();
+
+  let channel = 'channel: ok';
+  try { await bot.getChat(CHANNEL_ID); } catch (e) { channel = `channel: ${e.message}`; }
+  const report = [await setupEmoji(), restore.note, channel,
+    BACKUP_KEY ? 'backup: encrypted' : 'backup: NOT encrypted, set BACKUP_KEY'].join('\n');
   console.log(report);
-  await notice(OWNER_ID, `${E('info')} <code>${esc(report)}</code>`, 60);
+  await notice(OWNER_ID, `${E('info')} <code>${esc(report)}</code>`, 90);
+
   setInterval(() => {
     const now = Date.now();
     for (const s of SLOTS.values()) for (const [mid, e] of [...s.cache]) if (now - e.ts > CACHE_TTL) s.drop(mid);
   }, 60000);
+  setInterval(() => autoBackup().catch(() => {}), BACKUP_EVERY);
+
+  // reconnect saved sessions; a saved session without credentials on disk is forgotten
   for (const u of USERS.values()) {
     for (const kind of Object.keys(u.slots || {})) {
       if (!KINDS.includes(kind)) continue;
       const s = slotOf(u.id, kind);
       if (fs.existsSync(s.authDir)) { bootSlot(s).catch(() => {}); await sleep(600); }
+      else { delete u.slots[kind]; saveUser(u); }
     }
   }
 })();
